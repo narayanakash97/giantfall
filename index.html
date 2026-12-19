@@ -48,7 +48,7 @@ label{font-size:13px;margin-bottom:20px;display:flex;gap:10px;align-items:center
 
 <div class="screen on" id="menu">
   <h1>GIANTFALL</h1>
-  <div class="sub">Giants are walking into the city. Swing between the buildings on two hooks and cut them at the back of the neck. You are small and breakable: hit a wall too fast and you die.</div>
+  <div class="sub">Giants are walking into the city. Swing between the buildings on two hooks and cut them at the back of the neck. Crashing into walls and the ground no longer hurts. Only the giants can kill you.</div>
   <table>
     <tr><td>Mouse</td><td>Look and aim</td></tr>
     <tr><td>Left / right click (hold)</td><td>Fire left / right hook</td></tr>
@@ -60,8 +60,8 @@ label{font-size:13px;margin-bottom:20px;display:flex;gap:10px;align-items:center
     <tr><td>V</td><td>First / third person</td></tr>
     <tr><td>Esc</td><td>Pause</td></tr>
   </table>
-  <div class="sub">Blue canisters refill gas. Red boxes heal. The green pad in the central square refills both. Brake before you land. Sound on.</div>
-  <label>Mouse sensitivity <input id="sens" type="range" min="0.5" max="6" step="0.1"></label>
+  <div class="sub">Blue canisters refill gas. Red boxes heal. The green pad in the central square refills both. A landing assist slows fast falls near the ground. Sound on.</div>
+  <label>Mouse sensitivity <input id="sens" type="range" min="0.3" max="4" step="0.1"></label>
   <button id="play">PLAY</button>
 </div>
 <div class="screen" id="pause"><h1 style="font-size:40px">PAUSED</h1><div class="sub">Click anywhere to resume.</div></div>
@@ -77,8 +77,9 @@ const rand = (a, b) => a + Math.random() * (b - a);
 
 // ===== Tuning: change these numbers to change how the game feels =====
 const GRAV = 25;            // gravity, metres per second squared
-const SAFE_IMPACT = 18;     // hit anything slower than this (m/s) and you take no damage
-const IMPACT_DMG = 7;       // damage per m/s above the safe speed
+const LAND_DECEL = 40;      // landing assist: how hard it brakes a fast fall near the ground (m/s per second)
+const LAND_SAFE = 10;       // landing assist: the fall speed it brakes you down to (m/s)
+const MOUSE_SMOOTH = 30;    // higher = snappier aim, lower = floatier. Around 30 is barely noticeable
 const HOOK_RANGE = 90;      // how far a hook reaches, metres
 const MAX_SPEED = 80;
 const GIANT_TYPES = {
@@ -98,16 +99,18 @@ function vnoise(x, z) {
 }
 
 // ===== World: a grid of blocks =====
-const W = 192, H = 64, D = 192, CH = 16, NC = W / CH;
+const W = 384, H = 80, D = 384, CH = 16, NC = W / CH;
 const CX = W / 2, CZ = D / 2, BASE = 10, TOWN = 60;
+const WALL_R = 168, WALL_H = 30;   // the outer wall: radius and height in blocks
+const PLAY_R = 160;                // giants stay inside this radius
 const world = new Uint8Array(W * H * D);
 const ground = new Int16Array(W * D);
 const roofs = [];
 const I = (x, y, z) => (y * D + z) * W + x;
 function get(x, y, z) { if (y < 0) return 3; if (y >= H) return 0; if (x < 0 || z < 0 || x >= W || z >= D) return 3; return world[I(x, y, z)]; }
 function put(x, y, z, b) { if (x < 0 || z < 0 || y < 0 || x >= W || z >= D || y >= H) return; world[I(x, y, z)] = b; }
-//               1 grass   2 dirt    3 stone   4 planks  5 brick   6 roof    7 window  8 log     9 leaves  10 plaster 11 street 12 pad
-const COLORS = [0, 0x5fa04e, 0x8a5d3b, 0x8c8c8c, 0xb08850, 0xa0533f, 0x6e2f2a, 0x9fc4d8, 0x6b4a2b, 0x3f7d32, 0xe6dfcf, 0x777068, 0x52d97a];
+//               1 grass   2 dirt    3 stone   4 planks  5 brick   6 roof    7 window  8 log     9 leaves  10 plaster 11 street 12 pad    13 water  14 sand   15 wallstone
+const COLORS = [0, 0x5fa04e, 0x8a5d3b, 0x8c8c8c, 0xb08850, 0xa0533f, 0x6e2f2a, 0x9fc4d8, 0x6b4a2b, 0x3f7d32, 0xe6dfcf, 0x777068, 0x52d97a, 0x3f7fb0, 0xd8c48a, 0x9a948a];
 const breakable = b => b >= 4 && b <= 10;
 
 function building(x0, z0, w, d, h) {
@@ -132,16 +135,49 @@ function building(x0, z0, w, d, h) {
   roofs.push(new V3(x0 + w / 2, y0 + h + 1, z0 + d / 2));
 }
 
+// The river runs north to south, east of town, and wiggles
+const riverX = z => CX + 100 + 10 * Math.sin(z / 27) + 6 * Math.sin(z / 11);
+const inForest = (x, z) => x < CX - 72 && Math.hypot(x - CX, z - CZ) < PLAY_R;
+const TOWERS = [[0, -122], [0, 126], [58, -80], [-42, 96], [46, 142]]; // offsets from the centre
+
+function bigTree(x, z) { // forest trees: tall 2x2 trunks to hook onto
+  const gy = ground[x + z * W], th = 18 + Math.floor(rnd() * 13);
+  for (let y = 1; y <= th; y++) for (let a = 0; a < 2; a++) for (let b = 0; b < 2; b++) put(x + a, gy + y, z + b, 8);
+  const r = 4 + Math.floor(rnd() * 2);
+  for (let dy = -3; dy <= 3; dy++) for (let dz = -r; dz <= r + 1; dz++) for (let dx = -r; dx <= r + 1; dx++)
+    if ((dx - 0.5) ** 2 + dy * dy * 2.2 + (dz - 0.5) ** 2 <= r * r && get(x + dx, gy + th + dy, z + dz) === 0) put(x + dx, gy + th + dy, z + dz, 9);
+}
+function tower(x0, z0, h) { // tall hollow stone tower with a doorway, windows and a battlement on top
+  let gy = 0; for (let z = z0; z < z0 + 7; z++) for (let x = x0; x < x0 + 7; x++) gy = Math.max(gy, ground[x + z * W]);
+  const top = Math.min(gy + h, H - 4);
+  for (let y = gy + 1; y <= top; y++) for (let z = z0; z < z0 + 7; z++) for (let x = x0; x < x0 + 7; x++) {
+    const edge = x === x0 || x === x0 + 6 || z === z0 || z === z0 + 6;
+    if (!edge) { if (y === top) put(x, y, z, 15); continue; }
+    const win = (y - gy) % 6 === 3 && (x === x0 + 3 || z === z0 + 3);
+    const door = z === z0 && x >= x0 + 2 && x <= x0 + 4 && y <= gy + 4;
+    put(x, y, z, door ? 0 : win ? 7 : 15);
+  }
+  for (let z = z0; z < z0 + 7; z++) for (let x = x0; x < x0 + 7; x++)
+    if ((x === x0 || x === x0 + 6 || z === z0 || z === z0 + 6) && (x + z) % 2 === 0) put(x, top + 1, z, 15);
+  roofs.push(new V3(x0 + 3.5, top + 1, z0 + 3.5));
+}
+
 function generate() {
   for (let z = 0; z < D; z++) for (let x = 0; x < W; x++) {
-    const r = Math.hypot(x - CX, z - CZ), e = Math.max(Math.abs(x - CX), Math.abs(z - CZ));
-    let h = BASE;
-    if (r > TOWN) { const t = Math.min(1, (r - TOWN) / 28); h += Math.floor(t * t * 7 + t * 6 * vnoise(x / 13, z / 13)); }
-    if (e > 78) h += Math.floor((e - 78) * 2.2 * (0.55 + 0.45 * vnoise(x / 9 + 40, z / 9 + 40)));
+    const r = Math.hypot(x - CX, z - CZ);
+    let h = BASE, top = 1;
+    if (r > TOWN) { const t = Math.min(1, (r - TOWN) / 30); h += Math.floor(t * (2 + 5 * vnoise(x / 20, z / 20))); } // gentle rolling plains
+    if (r > WALL_R + 4) h += Math.floor((r - WALL_R - 4) * 0.9 * (0.6 + 0.4 * vnoise(x / 9 + 40, z / 9 + 40))); // mountains outside the wall
+    const rd = Math.abs(x - riverX(z));
+    if (r < WALL_R + 4) {
+      if (rd < 5) { h = BASE - 2; top = 13; }           // water
+      else if (rd < 8) { h = Math.min(h, BASE - 1); top = 14; } // sandy banks
+    }
     h = Math.min(h, H - 6);
     ground[x + z * W] = h;
-    for (let y = 0; y <= h; y++) put(x, y, z, y === h ? 1 : (y > h - 4 ? 2 : 3));
+    for (let y = 0; y <= h; y++) put(x, y, z, y === h ? top : (y > h - 4 ? 2 : 3));
   }
+  // town streets and the refill pad
   for (let z = 0; z < D; z++) for (let x = 0; x < W; x++) {
     const r = Math.hypot(x - CX, z - CZ); if (r >= TOWN) continue;
     const sx = ((x - CX) % 16 + 16) % 16, sz = ((z - CZ) % 16 + 16) % 16;
@@ -155,15 +191,37 @@ function generate() {
     let h = 6 + Math.floor(rnd() * rnd() * 26); if (rnd() < 0.12) h += 14;
     building(px + Math.floor(rnd() * (13 - w)), pz + Math.floor(rnd() * (13 - d)), w, d, Math.min(h, H - BASE - 4));
   }
-  for (let i = 0; i < 140; i++) {
-    const a = rnd() * Math.PI * 2, r = TOWN + 4 + rnd() * 30;
+  // the outer wall, with four gates and an arch where the river passes under
+  for (let z = 0; z < D; z++) for (let x = 0; x < W; x++) {
+    const dx = x - CX, dz = z - CZ, r = Math.hypot(dx, dz);
+    if (r < WALL_R || r >= WALL_R + 3) continue;
+    const gate = Math.min(Math.abs(dx), Math.abs(dz)) < 4, arch = Math.abs(x - riverX(z)) < 7;
+    const gy = ground[x + z * W];
+    for (let y = gy + 1; y <= BASE + WALL_H; y++) {
+      if ((gate && y <= BASE + 10) || (arch && y <= BASE + 6)) continue;
+      put(x, y, z, 15);
+    }
+    if (r >= WALL_R + 2 && (x + z) % 3 === 0) put(x, BASE + WALL_H + 1, z, 15); // battlements on the outer edge
+  }
+  // small trees scattered over the plains
+  for (let i = 0; i < 260; i++) {
+    const a = rnd() * Math.PI * 2, r = TOWN + 4 + rnd() * (PLAY_R - TOWN - 4);
     const x = Math.floor(CX + Math.cos(a) * r), z = Math.floor(CZ + Math.sin(a) * r);
-    if (x < 4 || z < 4 || x >= W - 4 || z >= D - 4) continue;
+    if (inForest(x, z) || Math.abs(x - riverX(z)) < 9) continue;
     const gy = ground[x + z * W], th = 9 + Math.floor(rnd() * 8);
     for (let y = 1; y <= th; y++) put(x, gy + y, z, 8);
     for (let dy = -2; dy <= 2; dy++) for (let dz = -3; dz <= 3; dz++) for (let dx = -3; dx <= 3; dx++)
       if (dx * dx + dy * dy * 2 + dz * dz <= 10 && get(x + dx, gy + th + dy, z + dz) === 0) put(x + dx, gy + th + dy, z + dz, 9);
   }
+  // the forest: a dense stand of tall trees to the west
+  for (let i = 0; i < 900; i++) {
+    const x = Math.floor(CX - 72 - rnd() * 95), z = Math.floor(CZ - 150 + rnd() * 300);
+    if (!inForest(x, z) || !inForest(x + 1, z + 1)) continue;
+    if (get(x - 3, ground[x + z * W] + 2, z) === 8 || get(x + 4, ground[x + z * W] + 2, z) === 8 || get(x, ground[x + z * W] + 2, z - 3) === 8 || get(x, ground[x + z * W] + 2, z + 4) === 8) continue; // keep a gap between trunks
+    if (get(x, ground[x + z * W] + 1, z)) continue;
+    bigTree(x, z);
+  }
+  for (const [ox, oz] of TOWERS) tower(CX + ox - 3, CZ + oz - 3, 42 + Math.floor(rnd() * 14));
 }
 generate();
 
@@ -285,6 +343,11 @@ function breakBlock(x, y, z) {
   if (lx === CH - 1 && cx < NC - 1) dirty.add(cx + 1 + cz * NC);
   if (lz === 0 && cz > 0) dirty.add(cx + (cz - 1) * NC);
   if (lz === CH - 1 && cz < NC - 1) dirty.add(cx + (cz + 1) * NC);
+}
+function cullChunks() { // skip drawing chunks hidden behind the fog
+  for (let i = 0; i < chunkMeshes.length; i++) { const m = chunkMeshes[i]; if (!m) continue;
+    const cx = (i % NC + 0.5) * CH, cz = (Math.floor(i / NC) + 0.5) * CH;
+    m.visible = Math.hypot(cx - camera.position.x, cz - camera.position.z) < 280; }
 }
 function flushDirty() { let k = 0; for (const ci of dirty) { buildChunk(ci); dirty.delete(ci); if (++k >= 3) break; } }
 
@@ -525,13 +588,20 @@ function updatePlayer(dt) {
   }
   const sp = v.length(); if (sp > MAX_SPEED) v.multiplyScalar(MAX_SPEED / sp);
   player.gas = clamp(player.gas, 0, 100);
+  // Landing assist: falling fast toward the ground? Brake so you touch down at a safe speed. Free, no gas.
+  if (!player.onGround && v.y < -LAND_SAFE && !lunge) {
+    const below = raycastVoxel(p.clone().add(new V3(0, 0.05, 0)), DOWN, 40);
+    if (below) {
+      const allowed = Math.sqrt(LAND_SAFE * LAND_SAFE + 2 * LAND_DECEL * below.t);
+      if (-v.y > allowed) { v.y = -allowed; if (Math.random() < 0.5) puff(p.clone(), 0xf4f4f4, 1, 2, 0.4, 0.5, 0); }
+    }
+  }
 
   const hit = physics(dt);
   const feet = p.clone().add(new V3(0, 0.1, 0));
-  if (hit.speed > SAFE_IMPACT) {
-    sfx.crash(Math.min(1, 0.5 + (hit.speed - SAFE_IMPACT) / 20));
+  if (hit.speed > 25) { // a hard bump: sound and dust, but crashes never hurt you
+    sfx.crash(Math.min(1, 0.3 + (hit.speed - 25) / 40));
     puff(feet, 0xb9a58a, 8, 3, 0.9);
-    damage((hit.speed - SAFE_IMPACT) * IMPACT_DMG, hit.axis === 'ground' ? `Hit the ground at ${Math.round(hit.speed)} m/s.` : `Slammed into a wall at ${Math.round(hit.speed)} m/s.`);
   } else if (hit.axis === 'ground' && hit.speed > 11) { rollT = 0.45; sfx.land(); puff(feet, 0xb9a58a, 5, 2, 0.6); }
   else if (hit.speed > 9) sfx.land();
 
@@ -668,7 +738,7 @@ function makeGiant(type, x, z) {
   pickWander(g);
   return g;
 }
-function pickWander(g) { const a = Math.random() * Math.PI * 2, r = Math.random() * 45; g.wander.set(CX + Math.cos(a) * r, 0, CZ + Math.sin(a) * r); }
+function pickWander(g) { const a = Math.random() * Math.PI * 2, r = Math.random() * (PLAY_R - 10); g.wander.set(CX + Math.cos(a) * r, 0, CZ + Math.sin(a) * r); }
 function napeWorld(g) { return g.torso.localToWorld(g.napeLocal.clone()); }
 function nearestNape() {
   let best = null; const c = chest();
@@ -727,8 +797,9 @@ function updateGiant(g, dt) {
     if (g.type === 'runner') want += Math.sin(time * 2.5 + g.seed) * 0.7; // runners zig-zag
     g.heading = turnTo(g.heading, want, t.turn * dt);
     const sp = chase && d2 < t.reach * 0.8 ? 0 : t.speed;
-    p.x = clamp(p.x + Math.sin(g.heading) * sp * dt, 8, W - 8);
-    p.z = clamp(p.z + Math.cos(g.heading) * sp * dt, 8, D - 8);
+    p.x += Math.sin(g.heading) * sp * dt; p.z += Math.cos(g.heading) * sp * dt;
+    const gr = Math.hypot(p.x - CX, p.z - CZ);
+    if (gr > PLAY_R) { p.x = CX + (p.x - CX) * PLAY_R / gr; p.z = CZ + (p.z - CZ) * PLAY_R / gr; } // the wall keeps giants in
     g.phase += sp * dt * 1.4 / g.s;
     const sw = Math.sin(g.phase);
     g.legL.rotation.x = sw * 0.5; g.legR.rotation.x = -sw * 0.5;
@@ -799,16 +870,16 @@ function removeGiant(g) {
 function spawnGiant() {
   const r = Math.random(), bruteP = Math.min(0.25, 0.08 + time / 600);
   const type = r < bruteP ? 'brute' : r < bruteP + 0.25 ? 'runner' : 'walker';
-  const a = Math.random() * Math.PI * 2, d = 74 + Math.random() * 10;
+  const a = Math.random() * Math.PI * 2, d = 85 + Math.random() * (PLAY_R - 90);
   giants.push(makeGiant(type, clamp(CX + Math.cos(a) * d, 12, W - 12), clamp(CZ + Math.sin(a) * d, 12, D - 12)));
 }
 let spawnT = 6;
 function spawner(dt) {
   spawnT -= dt;
-  const alive = giants.filter(g => g.state !== 'dying').length, max = Math.min(10, 4 + Math.floor(time / 45)); // more giants over time
+  const alive = giants.filter(g => g.state !== 'dying').length, max = Math.min(14, 6 + Math.floor(time / 40)); // more giants over time, more room for them
   if (alive < max && spawnT <= 0) { spawnGiant(); spawnT = 6; }
 }
-for (let i = 0; i < 4; i++) spawnGiant();
+for (let i = 0; i < 6; i++) spawnGiant();
 
 // ===== Slashing =====
 function slash() {
@@ -842,6 +913,9 @@ for (let i = 0; i < 12; i++) {
   const x = CX + (Math.floor(rnd() * 7) - 3) * 16 + 2, z = CZ + (Math.floor(rnd() * 7) - 3) * 16 + 2;
   if (Math.hypot(x - CX, z - CZ) < TOWN - 4) addPickup('gas', new V3(x, BASE + 1, z));
 }
+for (const [ox, oz] of TOWERS) { const r = roofs.find(q => Math.abs(q.x - CX - ox - 0.5) < 1 && Math.abs(q.z - CZ - oz - 0.5) < 1); if (r) { addPickup('gas', r.clone().add(new V3(-1.5, 0, 0))); addPickup('hp', r.clone().add(new V3(1.5, 0, 0))); } }
+for (let i = 0; i < 16; i++) { const a = i / 16 * Math.PI * 2 + 0.2; addPickup('gas', new V3(CX + Math.cos(a) * (WALL_R + 1), BASE + WALL_H + 1, CZ + Math.sin(a) * (WALL_R + 1))); }
+for (let i = 0; i < 10; i++) { const x = Math.floor(CX - 80 - rnd() * 80), z = Math.floor(CZ - 120 + rnd() * 240); if (inForest(x, z) && !get(x, ground[x + z * W] + 1, z)) addPickup('gas', new V3(x + 0.5, ground[x + z * W] + 1, z + 0.5)); }
 function updatePickups(dt) {
   for (const k of pickups) {
     const m = k.m;
@@ -862,7 +936,7 @@ const camPos = new V3(); let camReady = false;
 function updateCamera(dt) {
   if (!started) { // slow fly-over behind the menu
     const a = performance.now() / 12000;
-    camera.position.set(CX + Math.cos(a) * 80, 48, CZ + Math.sin(a) * 80);
+    camera.position.set(CX + Math.cos(a) * 110, 60, CZ + Math.sin(a) * 110);
     camera.lookAt(CX, BASE + 8, CZ);
     sky.position.copy(camera.position); placeSun(new V3(CX, 0, CZ));
     return;
@@ -948,9 +1022,10 @@ function updateHud() {
 
 // ===== Input =====
 let running = false, started = false;
-let sens = parseFloat(localStorage.getItem('giantfall-sens') || '2.2');
+let sens = parseFloat(localStorage.getItem('giantfall-sens-v2') || '1.4');
+let aimYaw = 0, aimPitch = 0; // where the mouse says to look; the camera eases toward it
 $('sens').value = sens;
-$('sens').oninput = e => { sens = parseFloat(e.target.value); localStorage.setItem('giantfall-sens', sens); };
+$('sens').oninput = e => { sens = parseFloat(e.target.value); localStorage.setItem('giantfall-sens-v2', sens); };
 function lock() { initAudio(); const r = canvas.requestPointerLock(); if (r && r.catch) r.catch(() => {}); }
 $('play').onclick = () => { started = true; lock(); };
 $('pause').onclick = lock;
@@ -961,8 +1036,8 @@ document.addEventListener('pointerlockchange', () => {
 });
 document.addEventListener('mousemove', e => {
   if (!running) return;
-  yaw -= e.movementX * sens * 0.001;
-  pitch = clamp(pitch - e.movementY * sens * 0.001, -1.5, 1.5);
+  aimYaw -= e.movementX * sens * 0.001;
+  aimPitch = clamp(aimPitch - e.movementY * sens * 0.001, -1.5, 1.5);
 });
 document.addEventListener('mousedown', e => {
   if (!running || !player.alive) return;
@@ -1001,9 +1076,10 @@ let last = performance.now();
 function frame(now) {
   requestAnimationFrame(frame);
   let dt = Math.min(0.05, (now - last) / 1000); last = now;
+  const ease = 1 - Math.exp(-MOUSE_SMOOTH * dt); yaw += (aimYaw - yaw) * ease; pitch += (aimPitch - pitch) * ease;
   if (running) { if (hitstop > 0) { hitstop -= dt; dt *= 0.08; } update(dt); }
   updateClouds(dt);
-  updateCamera(dt); updatePlayerModel(dt); updateHud(); updateAudio();
+  updateCamera(dt); cullChunks(); updatePlayerModel(dt); updateHud(); updateAudio();
   renderer.render(scene, camera);
 }
 requestAnimationFrame(frame);
